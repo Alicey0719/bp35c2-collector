@@ -219,6 +219,44 @@ func parseEPANDESC(ev bp35c2.Event) (EPANDescriptor, error) {
 	}, nil
 }
 
+// rejoinOnly tries to re-establish the PANA session on the previously
+// known channel/PAN without a fresh SKSCAN. Used as the cheap first
+// recovery level: SKTERM to drop any half-dead session, then set the
+// cached channel/PAN registers, then SKJOIN. If the meter has rotated
+// to a different channel this will fail and the caller falls back to
+// a full connectOnce.
+func (m *Manager) rejoinOnly(ctx context.Context, desc EPANDescriptor) (*Session, error) {
+	// SKTERM is best-effort: on some firmwares it fails if no session
+	// exists. We don't care — the next steps will still work.
+	termCtx, termCancel := context.WithTimeout(ctx, m.cfg.CommandTimeout)
+	if _, err := m.drv.Command(termCtx, "SKTERM"); err != nil {
+		m.log.Debug("SKTERM (ignored)", "err", err)
+	}
+	termCancel()
+
+	if err := m.simple(ctx, fmt.Sprintf("SKSREG S2 %02X", desc.Channel), m.cfg.CommandTimeout); err != nil {
+		return nil, fmt.Errorf("SKSREG S2: %w", err)
+	}
+	if err := m.simple(ctx, fmt.Sprintf("SKSREG S3 %04X", desc.PANID), m.cfg.CommandTimeout); err != nil {
+		return nil, fmt.Errorf("SKSREG S3: %w", err)
+	}
+
+	ipv6, err := macToLinkLocalIPv6(desc.Addr)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.doJoin(ctx, ipv6); err != nil {
+		return nil, err
+	}
+	return &Session{
+		MeterIP:  ipv6,
+		PANID:    desc.PANID,
+		Channel:  desc.Channel,
+		MeterMAC: desc.Addr,
+		mgr:      m,
+	}, nil
+}
+
 // doJoin sends SKJOIN and waits for the async EVENT 25 (success) or
 // EVENT 24 (failure). SKJOIN itself returns OK immediately; the join
 // outcome is separate.

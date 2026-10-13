@@ -76,5 +76,15 @@ func New(reg prometheus.Registerer) *Metrics {
 // MarkResponse records that the meter just responded.
 func (m *Metrics) MarkResponse() { m.lastResponseUnix.Store(time.Now().UnixNano()) }
 
+// LastResponse returns the time of the last successful meter response,
+// or the zero Time if no response has been observed yet.
+func (m *Metrics) LastResponse() time.Time {
+	ns := m.lastResponseUnix.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
 // SetState updates the session-state gauge.
 func (m *Metrics) SetState(s int) { m.SessionState.Set(float64(s)) }

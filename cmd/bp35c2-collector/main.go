@@ -164,14 +164,16 @@ func run() error {
 
 	// 4. B-route manager.
 	bmgr := broute.NewManager(drv, broute.Config{
-		BRouteID:       cfg.BRoute.ID,
-		BRoutePassword: cfg.BRoute.Password,
-		ScanDuration:   byte(cfg.BRoute.ScanTimeExp),
-		ChannelMask:    cfg.BRoute.ChannelMask,
-		JoinTimeout:    cfg.BRoute.PANAAuthTimeout,
-		CommandTimeout: cfg.BRoute.CommandTimeout,
-		InitialBackoff: cfg.BRoute.InitialBackoff,
-		MaxBackoff:     cfg.BRoute.MaxBackoff,
+		BRouteID:             cfg.BRoute.ID,
+		BRoutePassword:       cfg.BRoute.Password,
+		ScanDuration:         byte(cfg.BRoute.ScanTimeExp),
+		ChannelMask:          cfg.BRoute.ChannelMask,
+		JoinTimeout:          cfg.BRoute.PANAAuthTimeout,
+		CommandTimeout:       cfg.BRoute.CommandTimeout,
+		InitialBackoff:       cfg.BRoute.InitialBackoff,
+		MaxBackoff:           cfg.BRoute.MaxBackoff,
+		FatalEscalationCount: cfg.BRoute.FatalEscalationCount,
+		NotifySilentDebounce: cfg.BRoute.NotifySilentDebounce,
 	}, log)
 	if m != nil {
 		bmgr.OnReconnect = func() { m.Reconnects.Inc() }
@@ -185,19 +187,31 @@ func run() error {
 
 	// 6. Collector.
 	col := collector.New(mc, fanout, collector.Config{
-		InstantInterval:    cfg.Poll.InstantInterval,
-		CumulativeInterval: cfg.Poll.CumulativeInterval,
-		ScheduledInterval:  cfg.Poll.ScheduledInterval,
-		GetTimeout:         cfg.Poll.EchonetTimeout,
+		InstantInterval:             cfg.Poll.InstantInterval,
+		CumulativeInterval:          cfg.Poll.CumulativeInterval,
+		ScheduledInterval:           cfg.Poll.ScheduledInterval,
+		GetTimeout:                  cfg.Poll.EchonetTimeout,
+		ConsecutiveFailureThreshold: cfg.Poll.ConsecutiveFailureThreshold,
+		PDCZeroDropThreshold:        cfg.Poll.PDCZeroDropThreshold,
 	}, log)
 	if m != nil {
 		col.OnGetError = func(_ byte, _ error) { m.GetErrors.WithLabelValues("batch").Inc() }
 		col.OnGetSuccess = func() { m.MarkResponse() }
 	}
+	// Level 1 recovery wiring: N consecutive batch Get failures force a
+	// broute re-join. See broute.Manager.NotifyMeterSilent and the
+	// escalation ladder in broute.Manager.Run.
+	col.OnConsecutiveFailure = func(n uint32) {
+		bmgr.NotifyMeterSilent(fmt.Sprintf("%d consecutive Get failures", n))
+	}
+	// Suppress "not connected" tick noise while broute is in a
+	// non-connected state (initializing / scanning / joining /
+	// reconnecting).
+	col.IsConnected = func() bool { return bmgr.State() == broute.StateConnected }
 
 	// 7. systemd notification (READY=1 + watchdog).
 	sendReady(log)
-	watchdogCancel := startWatchdog(ctx, log)
+	watchdogCancel := startWatchdog(ctx, log, m)
 	defer watchdogCancel()
 
 	// If the driver's read loop dies (serial fd broken, USB unplug,
@@ -210,6 +224,17 @@ func run() error {
 			if err := drv.ReadError(); err != nil {
 				log.Error("bp35c2 driver terminated — exiting for restart", "err", err)
 			}
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	// Level 3 recovery: once broute signals fatal, exit so systemd
+	// Restart= brings us back with a reset BP35C2 module.
+	go func() {
+		select {
+		case <-bmgr.Fatal():
+			log.Error("broute signalled fatal — exiting for systemd restart")
 			cancel()
 		case <-ctx.Done():
 		}
@@ -274,7 +299,16 @@ func sendReady(log *slog.Logger) {
 	}
 }
 
-func startWatchdog(ctx context.Context, log *slog.Logger) context.CancelFunc {
+// startWatchdog pings systemd's watchdog every WatchdogSec/2 but only
+// as long as the meter is actually responding: if m is non-nil and
+// the last successful meter response is older than WatchdogSec, we
+// stop pinging, which lets systemd kill and restart us as the final
+// backstop against a stuck module that even broute's escalation
+// couldn't recover from.
+//
+// Until the very first meter response arrives (startup grace), we
+// always ping — the probe can legitimately take minutes.
+func startWatchdog(ctx context.Context, log *slog.Logger, m *metrics.Metrics) context.CancelFunc {
 	interval, err := daemon.SdWatchdogEnabled(false)
 	if err != nil {
 		log.Warn("sd_watchdog check failed", "err", err)
@@ -286,9 +320,23 @@ func startWatchdog(ctx context.Context, log *slog.Logger) context.CancelFunc {
 	go func() {
 		t := time.NewTicker(interval / 2)
 		defer t.Stop()
+		var warnedQuiet bool
 		for {
 			select {
 			case <-t.C:
+				if m != nil {
+					last := m.LastResponse()
+					if !last.IsZero() && time.Since(last) > interval {
+						if !warnedQuiet {
+							log.Error("meter has been silent longer than WatchdogSec — withholding sd_notify to force systemd restart",
+								"silent_for", time.Since(last).String(),
+								"watchdog", interval.String())
+							warnedQuiet = true
+						}
+						continue
+					}
+					warnedQuiet = false
+				}
 				_, _ = daemon.SdNotify(false, daemon.SdNotifyWatchdog)
 			case <-wdCtx.Done():
 				return

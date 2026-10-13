@@ -18,11 +18,11 @@ import (
 
 // Config is the top-level configuration.
 type Config struct {
-	Serial     Serial      `yaml:"serial"`
-	BRoute     BRoute      `yaml:"broute"`
-	Poll       Poll        `yaml:"poll"`
-	Sinks      Sinks       `yaml:"sinks"`
-	Log        Log         `yaml:"log"`
+	Serial Serial `yaml:"serial"`
+	BRoute BRoute `yaml:"broute"`
+	Poll   Poll   `yaml:"poll"`
+	Sinks  Sinks  `yaml:"sinks"`
+	Log    Log    `yaml:"log"`
 }
 
 type Serial struct {
@@ -31,22 +31,26 @@ type Serial struct {
 }
 
 type BRoute struct {
-	ID              string        `yaml:"id"`
-	Password        string        `yaml:"password"`
-	StateDir        string        `yaml:"state_dir"`
-	ScanTimeExp     int           `yaml:"scan_time_exp"`
-	ChannelMask     uint32        `yaml:"channel_mask"`
-	PANAAuthTimeout time.Duration `yaml:"pana_auth_timeout"`
-	CommandTimeout  time.Duration `yaml:"command_timeout"`
-	InitialBackoff  time.Duration `yaml:"initial_backoff"`
-	MaxBackoff      time.Duration `yaml:"max_backoff"`
+	ID                   string        `yaml:"id"`
+	Password             string        `yaml:"password"`
+	StateDir             string        `yaml:"state_dir"`
+	ScanTimeExp          int           `yaml:"scan_time_exp"`
+	ChannelMask          uint32        `yaml:"channel_mask"`
+	PANAAuthTimeout      time.Duration `yaml:"pana_auth_timeout"`
+	CommandTimeout       time.Duration `yaml:"command_timeout"`
+	InitialBackoff       time.Duration `yaml:"initial_backoff"`
+	MaxBackoff           time.Duration `yaml:"max_backoff"`
+	FatalEscalationCount int           `yaml:"fatal_escalation_count"`
+	NotifySilentDebounce time.Duration `yaml:"notify_silent_debounce"`
 }
 
 type Poll struct {
-	InstantInterval    time.Duration `yaml:"instant_interval"`
-	CumulativeInterval time.Duration `yaml:"cumulative_interval"`
-	ScheduledInterval  time.Duration `yaml:"scheduled_interval"`
-	EchonetTimeout     time.Duration `yaml:"echonet_timeout"`
+	InstantInterval             time.Duration `yaml:"instant_interval"`
+	CumulativeInterval          time.Duration `yaml:"cumulative_interval"`
+	ScheduledInterval           time.Duration `yaml:"scheduled_interval"`
+	EchonetTimeout              time.Duration `yaml:"echonet_timeout"`
+	ConsecutiveFailureThreshold int           `yaml:"consecutive_failure_threshold"`
+	PDCZeroDropThreshold        int           `yaml:"pdc_zero_drop_threshold"`
 }
 
 type Sinks struct {
@@ -93,19 +97,23 @@ func Default() Config {
 	return Config{
 		Serial: Serial{Device: "/dev/ttyUSB0", Baud: 115200},
 		BRoute: BRoute{
-			StateDir:        "/var/lib/bp35c2-collector",
-			ScanTimeExp:     6,
-			ChannelMask:     0x0003FFF0,
-			PANAAuthTimeout: 720 * time.Second,
-			CommandTimeout:  6 * time.Second,
-			InitialBackoff:  5 * time.Second,
-			MaxBackoff:      300 * time.Second,
+			StateDir:             "/var/lib/bp35c2-collector",
+			ScanTimeExp:          6,
+			ChannelMask:          0x0003FFF0,
+			PANAAuthTimeout:      720 * time.Second,
+			CommandTimeout:       6 * time.Second,
+			InitialBackoff:       5 * time.Second,
+			MaxBackoff:           300 * time.Second,
+			FatalEscalationCount: 3,
+			NotifySilentDebounce: 60 * time.Second,
 		},
 		Poll: Poll{
-			InstantInterval:    10 * time.Second,
-			CumulativeInterval: 60 * time.Second,
-			ScheduledInterval:  30 * time.Minute,
-			EchonetTimeout:     5 * time.Second,
+			InstantInterval:             10 * time.Second,
+			CumulativeInterval:          60 * time.Second,
+			ScheduledInterval:           30 * time.Minute,
+			EchonetTimeout:              5 * time.Second,
+			ConsecutiveFailureThreshold: 5,
+			PDCZeroDropThreshold:        3,
 		},
 		Sinks: Sinks{
 			Stdout:     StdoutSink{Enabled: true},
@@ -169,6 +177,15 @@ func (c Config) Validate() error {
 	}
 	if c.Sinks.Prometheus.Enabled && c.Sinks.Prometheus.Listen == "" {
 		return errors.New("config: prometheus enabled but listen address missing")
+	}
+	if c.BRoute.FatalEscalationCount < 1 {
+		return errors.New("config: broute.fatal_escalation_count must be >= 1")
+	}
+	if c.Poll.ConsecutiveFailureThreshold < 1 {
+		return errors.New("config: poll.consecutive_failure_threshold must be >= 1")
+	}
+	if c.Poll.PDCZeroDropThreshold < 1 {
+		return errors.New("config: poll.pdc_zero_drop_threshold must be >= 1")
 	}
 	return nil
 }

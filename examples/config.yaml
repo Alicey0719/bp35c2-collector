@@ -26,12 +26,26 @@ broute:
   command_timeout: 6s
   initial_backoff: 5s
   max_backoff: 5m
+  # After N consecutive escalations fail to recover, exit non-zero and
+  # let systemd Restart= bring us back with a fresh module state.
+  fatal_escalation_count: 3
+  # Suppress duplicate "meter is silent" triggers while a recovery is
+  # already in flight.
+  notify_silent_debounce: 60s
 
 poll:
   instant_interval: 10s       # E7 (power) + E8 (current) + E9 (voltage)
   cumulative_interval: 60s    # E0 + E3 + 88
   scheduled_interval: 30m     # EA + EB
   echonet_timeout: 5s
+  # Trigger a B-route re-join after this many consecutive Get failures
+  # (any batch). Each successful response resets the counter.
+  consecutive_failure_threshold: 5
+  # Drop an EPC from future polls after this many consecutive PDC=0
+  # responses. A single PDC>0 response resets the streak, so a meter
+  # that returns PDC=0 only on the first poll after re-connect is not
+  # falsely marked unsupported.
+  pdc_zero_drop_threshold: 3
 
 sinks:
   stdout:

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Alicey0719/bp35c2-collector/internal/echonet"
@@ -23,12 +24,25 @@ import (
 	"github.com/Alicey0719/bp35c2-collector/internal/sink"
 )
 
-// Config bundles polling intervals.
+// Config bundles polling intervals and recovery thresholds.
 type Config struct {
 	InstantInterval    time.Duration
 	CumulativeInterval time.Duration
 	ScheduledInterval  time.Duration
 	GetTimeout         time.Duration
+	// ConsecutiveFailureThreshold: fire OnConsecutiveFailure once the
+	// batch-failure counter reaches this value. Reset on any successful
+	// Get. Zero defaults to 5.
+	ConsecutiveFailureThreshold int
+	// PDCZeroDropThreshold: drop an EPC from future batches only after
+	// this many consecutive PDC=0 responses for it. Any PDC>0 response
+	// resets the streak. Zero defaults to 3.
+	//
+	// A single PDC=0 is not enough: some meters return PDC=0 for a
+	// property on the first poll after re-join and then start answering
+	// normally. Permanent-dropping on the first miss silently loses
+	// the series.
+	PDCZeroDropThreshold int
 }
 
 // Collector runs the polling loop.
@@ -39,21 +53,33 @@ type Collector struct {
 	log  *slog.Logger
 
 	// oneShot properties.
-	oneShotMu sync.RWMutex
-	coeff     uint32
-	unitByte  byte
-	epcMap    map[byte]struct{}
+	oneShotMu   sync.RWMutex
+	coeff       uint32
+	unitByte    byte
+	epcMap      map[byte]struct{}
 	haveOneShot bool
 
-	// unsupported EPCs discovered at runtime (PDC=0 in a Get response).
-	// Skipped from future batches so we don't spam warnings for props
-	// the meter never returns.
+	// unsupported EPCs discovered at runtime (PDC=0 streak reached the
+	// configured threshold). Skipped from future batches so we don't
+	// spam warnings for props the meter never returns. pdcZeroStreak
+	// tracks how many consecutive PDC=0 responses each EPC has had.
 	unsupportedMu sync.RWMutex
 	unsupported   map[byte]struct{}
+	pdcZeroStreak map[byte]int
+
+	// consecutiveFailures counts batch Get failures in a row. Reset to
+	// 0 on any successful Get. When it crosses the configured threshold
+	// OnConsecutiveFailure fires once per threshold crossing.
+	consecutiveFailures atomic.Uint32
 
 	// hooks
-	OnGetError    func(epc byte, err error)
-	OnGetSuccess  func()
+	OnGetError           func(epc byte, err error)
+	OnGetSuccess         func()
+	OnConsecutiveFailure func(count uint32)
+	// IsConnected lets the collector skip ticks silently while the
+	// broute manager is still (re)connecting, instead of generating
+	// "meter: not connected" noise for every tick.
+	IsConnected func() bool
 }
 
 // New constructs a Collector.
@@ -72,6 +98,12 @@ func New(cli *meter.Client, s sink.Sink, cfg Config, log *slog.Logger) *Collecto
 	}
 	if cfg.GetTimeout == 0 {
 		cfg.GetTimeout = 5 * time.Second
+	}
+	if cfg.ConsecutiveFailureThreshold == 0 {
+		cfg.ConsecutiveFailureThreshold = 5
+	}
+	if cfg.PDCZeroDropThreshold == 0 {
+		cfg.PDCZeroDropThreshold = 3
 	}
 	return &Collector{cli: cli, sink: s, cfg: cfg, log: log.With("component", "collector")}
 }
@@ -187,23 +219,82 @@ func (c *Collector) supports(epc byte) bool {
 	return ok
 }
 
-// markUnsupported records an EPC as not implemented by this meter so
-// future collect batches skip it. Idempotent; logs only the first time.
-func (c *Collector) markUnsupported(epc byte, reason string) {
+// recordPDCZero bumps the PDC=0 streak for epc. Once it reaches
+// PDCZeroDropThreshold the EPC is dropped from future polls.
+func (c *Collector) recordPDCZero(epc byte) {
 	c.unsupportedMu.Lock()
 	defer c.unsupportedMu.Unlock()
+	if _, already := c.unsupported[epc]; already {
+		return
+	}
+	if c.pdcZeroStreak == nil {
+		c.pdcZeroStreak = make(map[byte]int)
+	}
+	c.pdcZeroStreak[epc]++
+	if c.pdcZeroStreak[epc] < c.cfg.PDCZeroDropThreshold {
+		c.log.Debug("PDC=0 (not yet at drop threshold)",
+			"epc", fmt.Sprintf("%#x", epc),
+			"streak", c.pdcZeroStreak[epc],
+			"threshold", c.cfg.PDCZeroDropThreshold)
+		return
+	}
 	if c.unsupported == nil {
 		c.unsupported = make(map[byte]struct{})
 	}
-	if _, seen := c.unsupported[epc]; seen {
-		return
-	}
 	c.unsupported[epc] = struct{}{}
 	c.log.Info("meter reports EPC unsupported — dropped from future polls",
-		"epc", fmt.Sprintf("%#x", epc), "reason", reason)
+		"epc", fmt.Sprintf("%#x", epc),
+		"reason", "PDC=0 in Get response",
+		"streak", c.pdcZeroStreak[epc])
+}
+
+// recordPDCOk clears the PDC=0 streak for epc.
+func (c *Collector) recordPDCOk(epc byte) {
+	c.unsupportedMu.Lock()
+	defer c.unsupportedMu.Unlock()
+	if c.pdcZeroStreak == nil || c.pdcZeroStreak[epc] == 0 {
+		return
+	}
+	delete(c.pdcZeroStreak, epc)
+}
+
+// recordFailure increments the consecutive-failure counter and fires
+// the OnConsecutiveFailure hook exactly when the counter crosses the
+// configured threshold (so a long outage emits one notification, not a
+// steady stream).
+func (c *Collector) recordFailure() {
+	n := c.consecutiveFailures.Add(1)
+	if n == uint32(c.cfg.ConsecutiveFailureThreshold) && c.OnConsecutiveFailure != nil {
+		c.OnConsecutiveFailure(n)
+	}
+}
+
+func (c *Collector) recordSuccess() {
+	c.consecutiveFailures.Store(0)
+	if c.OnGetSuccess != nil {
+		c.OnGetSuccess()
+	}
+}
+
+// skipIfDisconnected returns true if the collector should silently skip
+// this tick because the broute layer is not currently connected.
+// Prevents a flood of "meter: not connected" log lines during a
+// multi-minute reconnect.
+func (c *Collector) skipIfDisconnected(label string) bool {
+	if c.IsConnected == nil {
+		return false
+	}
+	if c.IsConnected() {
+		return false
+	}
+	c.log.Debug("skipping Get — broute not connected", "batch", label)
+	return true
 }
 
 func (c *Collector) collectInstant(ctx context.Context) {
+	if c.skipIfDisconnected("instant") {
+		return
+	}
 	epcs := []byte{}
 	for _, e := range []byte{meter.EPCInstantPower, meter.EPCInstantCurrent, meter.EPCInstantVoltage} {
 		if c.supports(e) {
@@ -218,25 +309,28 @@ func (c *Collector) collectInstant(ctx context.Context) {
 	f, err := c.cli.Get(cctx, epcs...)
 	if err != nil {
 		c.log.Warn("instant Get failed", "err", err)
+		c.recordFailure()
 		if c.OnGetError != nil {
 			c.OnGetError(0, err)
 		}
 		return
 	}
-	if c.OnGetSuccess != nil {
-		c.OnGetSuccess()
-	}
+	c.recordSuccess()
 	now := time.Now()
 	for _, p := range f.Props {
 		if len(p.EDT) == 0 {
-			c.markUnsupported(p.EPC, "PDC=0 in Get response")
+			c.recordPDCZero(p.EPC)
 			continue
 		}
+		c.recordPDCOk(p.EPC)
 		c.emitInstant(p, now)
 	}
 }
 
 func (c *Collector) collectCumulative(ctx context.Context) {
+	if c.skipIfDisconnected("cumulative") {
+		return
+	}
 	epcs := []byte{}
 	for _, e := range []byte{meter.EPCCumulativeForward, meter.EPCCumulativeReverse, meter.EPCFaultStatus} {
 		if c.supports(e) {
@@ -251,28 +345,31 @@ func (c *Collector) collectCumulative(ctx context.Context) {
 	f, err := c.cli.Get(cctx, epcs...)
 	if err != nil {
 		c.log.Warn("cumulative Get failed", "err", err)
+		c.recordFailure()
 		if c.OnGetError != nil {
 			c.OnGetError(0, err)
 		}
 		return
 	}
-	if c.OnGetSuccess != nil {
-		c.OnGetSuccess()
-	}
+	c.recordSuccess()
 	now := time.Now()
 	c.oneShotMu.RLock()
 	coeff, unit := c.coeff, c.unitByte
 	c.oneShotMu.RUnlock()
 	for _, p := range f.Props {
 		if len(p.EDT) == 0 {
-			c.markUnsupported(p.EPC, "PDC=0 in Get response")
+			c.recordPDCZero(p.EPC)
 			continue
 		}
+		c.recordPDCOk(p.EPC)
 		c.emitCumulative(p, now, coeff, unit)
 	}
 }
 
 func (c *Collector) collectScheduled(ctx context.Context) {
+	if c.skipIfDisconnected("scheduled") {
+		return
+	}
 	epcs := []byte{}
 	for _, e := range []byte{meter.EPCScheduledCumForward, meter.EPCScheduledCumReverse} {
 		if c.supports(e) {
@@ -287,22 +384,22 @@ func (c *Collector) collectScheduled(ctx context.Context) {
 	f, err := c.cli.Get(cctx, epcs...)
 	if err != nil {
 		c.log.Warn("scheduled Get failed", "err", err)
+		c.recordFailure()
 		if c.OnGetError != nil {
 			c.OnGetError(0, err)
 		}
 		return
 	}
-	if c.OnGetSuccess != nil {
-		c.OnGetSuccess()
-	}
+	c.recordSuccess()
 	c.oneShotMu.RLock()
 	coeff, unit := c.coeff, c.unitByte
 	c.oneShotMu.RUnlock()
 	for _, p := range f.Props {
 		if len(p.EDT) == 0 {
-			c.markUnsupported(p.EPC, "PDC=0 in Get response")
+			c.recordPDCZero(p.EPC)
 			continue
 		}
+		c.recordPDCOk(p.EPC)
 		c.emitScheduled(p, coeff, unit)
 	}
 }

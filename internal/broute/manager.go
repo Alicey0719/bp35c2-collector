@@ -50,6 +50,14 @@ type Config struct {
 	// InitialBackoff / MaxBackoff bracket the reconnection back-off.
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
+	// FatalEscalationCount: after this many consecutive full-rescan
+	// failures (level 2), the manager gives up and signals Fatal().
+	// main.go then exits non-zero to let systemd restart the process
+	// (and with it, hopefully, a hung BP35C2 module). Default 3.
+	FatalEscalationCount int
+	// NotifySilentDebounce suppresses repeated NotifyMeterSilent calls
+	// while a reconnect is already in flight. Default 60s.
+	NotifySilentDebounce time.Duration
 }
 
 // Incoming carries one received ECHONET Lite payload.
@@ -106,6 +114,20 @@ type Manager struct {
 	discMu sync.Mutex
 	disc   chan error
 
+	// lastSession preserves the EPAN descriptor of the most recent
+	// successful connection so a cheap re-join can skip SKSCAN.
+	lastMu   sync.Mutex
+	lastDesc *EPANDescriptor
+
+	// lastSilentNS gates NotifyMeterSilent to debounce bursty callers.
+	lastSilentNS atomic.Int64
+
+	// fatalCh is closed once when the manager has exhausted its
+	// recovery escalation. Consumers watch it to trigger a process
+	// restart (via main's root-ctx cancel).
+	fatalCh   chan struct{}
+	fatalOnce sync.Once
+
 	OnReconnect   func()
 	OnAuthFailure func()
 	OnStateChange func(State)
@@ -134,15 +156,46 @@ func NewManager(drv *bp35c2.Driver, cfg Config, log *slog.Logger) *Manager {
 	if cfg.MaxBackoff == 0 {
 		cfg.MaxBackoff = 300 * time.Second
 	}
+	if cfg.FatalEscalationCount == 0 {
+		cfg.FatalEscalationCount = 3
+	}
+	if cfg.NotifySilentDebounce == 0 {
+		cfg.NotifySilentDebounce = 60 * time.Second
+	}
 	m := &Manager{
 		cfg:         cfg,
 		drv:         drv,
 		log:         log.With("component", "broute"),
 		incoming:    make(chan Incoming, 32),
 		connectedCh: make(chan struct{}),
+		fatalCh:     make(chan struct{}),
 	}
 	m.state.Store(int32(StateDisconnected))
 	return m
+}
+
+// Fatal returns a channel closed when the manager has exhausted its
+// escalation chain and considers the module/meter unrecoverable
+// without a process restart. main.go consumes this to cancel the root
+// context.
+func (m *Manager) Fatal() <-chan struct{} { return m.fatalCh }
+
+// NotifyMeterSilent is called by higher layers (collector) when it
+// has observed N consecutive meter timeouts despite the manager still
+// believing it is connected. We route this into the standard disconnect
+// path so Run() loops back into reconnection. Debounced so a flood of
+// timeouts during an in-flight reconnect doesn't amplify.
+func (m *Manager) NotifyMeterSilent(reason string) {
+	now := time.Now().UnixNano()
+	last := m.lastSilentNS.Load()
+	if last != 0 && time.Duration(now-last) < m.cfg.NotifySilentDebounce {
+		return
+	}
+	if !m.lastSilentNS.CompareAndSwap(last, now) {
+		return
+	}
+	m.log.Warn("meter silent — forcing reconnect", "reason", reason)
+	m.notifyDisconnect(fmt.Errorf("meter silent: %s", reason))
 }
 
 // State returns the current connection state.
@@ -172,20 +225,59 @@ func (m *Manager) WaitConnected(ctx context.Context) (*Session, error) {
 }
 
 // Run supervises the connection until ctx is cancelled.
+//
+// Reconnection escalates in three levels when the current session dies
+// or NotifyMeterSilent is called:
+//
+//   - Level 1 (rejoin): if we have a cached EPAN descriptor, try
+//     SKTERM + SKJOIN against the same channel/PAN. One attempt only;
+//     if it fails we fall through to level 2.
+//   - Level 2 (full scan): run connectOnce from SKRESET. Counted
+//     against fatalFailures.
+//   - Level 3 (fatal): after FatalEscalationCount level-2 failures in a
+//     row, close Fatal() so main.go can exit for a systemd restart.
 func (m *Manager) Run(ctx context.Context) error {
 	go m.dispatchEvents(ctx)
 
 	backoff := m.cfg.InitialBackoff
+	fatalFailures := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		m.setState(StateInitializing)
-		sess, err := m.connectOnce(ctx)
+
+		sess, usedRejoin, err := m.reconnect(ctx)
 		if err != nil {
-			m.log.Error("broute connect failed", "err", err, "backoff", backoff.String())
+			if usedRejoin {
+				// A rejoin-only attempt failing is not counted against the
+				// fatal escalation budget — it is a cheap first try and
+				// often fails on a hung module where only SKRESET helps.
+				// Just loop back and the next iteration will go full scan.
+				m.log.Warn("rejoin failed — falling through to full scan", "err", err)
+				continue
+			}
+			fatalFailures++
+			m.log.Error("broute connect failed",
+				"err", err,
+				"backoff", backoff.String(),
+				"attempt", fatalFailures,
+				"fatal_at", m.cfg.FatalEscalationCount)
 			if m.OnReconnect != nil {
 				m.OnReconnect()
+			}
+			if fatalFailures >= m.cfg.FatalEscalationCount {
+				m.log.Error("broute: giving up after repeated full-scan failures — signalling fatal",
+					"attempts", fatalFailures)
+				m.signalFatal()
+				// Keep looping until ctx is cancelled — main.go will do
+				// that in response to Fatal(). Returning here would race
+				// the main goroutine's cancel.
+				select {
+				case <-time.After(backoff):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				continue
 			}
 			select {
 			case <-time.After(backoff):
@@ -195,7 +287,9 @@ func (m *Manager) Run(ctx context.Context) error {
 			backoff = nextBackoff(backoff, m.cfg.MaxBackoff)
 			continue
 		}
+
 		backoff = m.cfg.InitialBackoff
+		fatalFailures = 0
 		m.installSession(sess)
 		m.setState(StateConnected)
 		m.log.Info("broute connected",
@@ -214,6 +308,51 @@ func (m *Manager) Run(ctx context.Context) error {
 		}
 		m.log.Warn("broute link lost", "err", reason)
 	}
+}
+
+// reconnect decides between a cheap rejoin and a full scan.
+// The second return is true if the attempt was a rejoin — callers
+// use that to decide whether a failure should count toward the fatal
+// escalation budget.
+func (m *Manager) reconnect(ctx context.Context) (*Session, bool, error) {
+	m.lastMu.Lock()
+	desc := m.lastDesc
+	m.lastMu.Unlock()
+	if desc != nil {
+		m.setState(StateJoining)
+		m.log.Info("attempting fast rejoin on cached descriptor",
+			"channel", desc.Channel,
+			"pan_id", fmt.Sprintf("%#04x", desc.PANID))
+		sess, err := m.rejoinOnly(ctx, *desc)
+		if err == nil {
+			return sess, true, nil
+		}
+		// Rejoin failed — forget the cached descriptor so the next loop
+		// iteration goes full-scan without re-trying the stale one.
+		m.lastMu.Lock()
+		m.lastDesc = nil
+		m.lastMu.Unlock()
+		return nil, true, err
+	}
+	m.setState(StateInitializing)
+	sess, err := m.connectOnce(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	// Remember the descriptor for the next reconnect cycle.
+	m.lastMu.Lock()
+	cp := EPANDescriptor{
+		Channel: sess.Channel,
+		PANID:   sess.PANID,
+		Addr:    sess.MeterMAC,
+	}
+	m.lastDesc = &cp
+	m.lastMu.Unlock()
+	return sess, false, nil
+}
+
+func (m *Manager) signalFatal() {
+	m.fatalOnce.Do(func() { close(m.fatalCh) })
 }
 
 func (m *Manager) installSession(s *Session) {

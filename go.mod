@@ -3,7 +3,7 @@ module github.com/Alicey0719/bp35c2-collector
 go 1.25.5
 
 require (
-	github.com/coreos/go-systemd/v22 v22.7.0
+	github.com/coreos/go-systemd/v22 v22.8.0
 	github.com/influxdata/influxdb-client-go/v2 v2.14.0
 	github.com/prometheus/client_golang v1.24.1
 	go.bug.st/serial v1.8.0

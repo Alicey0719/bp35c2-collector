@@ -147,7 +147,7 @@ jobs:
       - name: List artifacts
         run: ls -la dist
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           # Everything the build job produced: bare binaries, tarballs,
           # and their sha256 sidecars.
